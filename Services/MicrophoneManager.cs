@@ -24,7 +24,7 @@ public sealed class MicrophoneManager : IDisposable
     private readonly ILogger<MicrophoneManager> _logger;
     private readonly object _gate = new();
     private WasapiCapture? _capture;
-    private BufferedWaveProvider? _buffer;
+    private volatile BufferedWaveProvider? _buffer;
     private CancellationTokenSource? _pumpCancellation;
     private Task? _pumpTask;
     private bool _isStopping;
@@ -72,6 +72,18 @@ public sealed class MicrophoneManager : IDisposable
     }
 
     public bool IsAvailable => Devices.Count > 0;
+
+    /// <summary>是否有一个线程正在打开设备。</summary>
+    public bool IsStarting
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _starting;
+            }
+        }
+    }
 
     /// <summary>当前采集使用的采样率（单声道）。</summary>
     public int CaptureSampleRate { get; private set; } = RecorderSettings.SampleRate;
@@ -150,9 +162,12 @@ public sealed class MicrophoneManager : IDisposable
             if (_capture != null || _syntheticRunning)
                 return true;
 
-            // 另一个线程正在打开设备：避免并发创建两套采集，否则会泄漏一套并重复写入采样。
+            // 另一个线程正在打开设备：不要谎报成功，否则调用方会拿到一个还没有采集的“已打开”。
             if (_starting)
-                return true;
+            {
+                error = "麦克风正在打开，请稍候再试。";
+                return false;
+            }
 
             _starting = true;
             generation = _captureGeneration;
@@ -427,7 +442,8 @@ public sealed class MicrophoneManager : IDisposable
     }
 #endif
 
-    private void OnDataAvailable(object? sender, WaveInEventArgs e)    {
+    private void OnDataAvailable(object? sender, WaveInEventArgs e)
+    {
         var buffer = _buffer;
         if (buffer == null || e.BytesRecorded <= 0)
             return;
@@ -444,12 +460,16 @@ public sealed class MicrophoneManager : IDisposable
 
     private void OnRecordingStopped(object? sender, StoppedEventArgs e)
     {
-        if (e.Exception == null || _isStopping)
+        if (e.Exception == null)
             return;
 
-        // 事件可能被 Post 到 UI 线程后延迟执行；若期间已经换了新的采集，忽略这条过期事件。
-        if (!ReferenceEquals(sender, _capture))
-            return;
+        // 事件可能被 Post 到 UI 线程后延迟执行；加锁读取状态，
+        // 并忽略期间已经被替换掉的旧采集的过期事件。
+        lock (_gate)
+        {
+            if (_isStopping || !ReferenceEquals(sender, _capture))
+                return;
+        }
 
         LastError = e.Exception.Message;
         _logger.LogError(e.Exception, "麦克风采集中断。");
@@ -531,10 +551,14 @@ public sealed class MicrophoneManager : IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
-            return;
+        lock (_gate)
+        {
+            if (_disposed)
+                return;
 
-        _disposed = true;
+            _disposed = true;
+        }
+
         StopCapture();
     }
 }

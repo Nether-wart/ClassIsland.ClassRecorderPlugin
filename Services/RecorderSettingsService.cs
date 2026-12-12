@@ -76,8 +76,11 @@ public class RecorderSettingsService
             var previous = _pendingSave;
             var next = new CancellationTokenSource();
             _pendingSave = next;
+
+            // 只取消、不释放：上一次的保存任务可能还没开始执行 Task.Delay，
+            // 此时释放 CTS 会让它注册取消回调时抛 ObjectDisposedException。
+            // CTS 没有定时器或等待句柄时交给 GC 回收即可。
             previous?.Cancel();
-            previous?.Dispose();
 
             var token = next.Token;
             _ = Task.Run(async () =>

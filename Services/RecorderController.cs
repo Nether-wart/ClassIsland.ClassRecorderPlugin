@@ -30,6 +30,9 @@ public class RecorderController : IDisposable
     /// <summary>开始录制前提示的提前秒数。</summary>
     private const int PromptLeadSeconds = 5;
 
+    /// <summary>写入/创建录音文件失败后，重启片段前的等待秒数。</summary>
+    private const int SegmentRetrySeconds = 30;
+
     private readonly RecorderSettingsService _settingsService;
     private readonly MicrophoneManager _microphone;
     private readonly StorageService _storage;
@@ -203,6 +206,7 @@ public class RecorderController : IDisposable
 
         EnsureMicrophone(now, settings, current != null);
 
+        var releaseMicrophone = false;
         lock (_gate)
         {
             MaybePrompt(windows, now, settings);
@@ -240,8 +244,9 @@ public class RecorderController : IDisposable
                 }
                 else if (_liveRecorder == null && _microphone.IsCapturing && canStartSegment)
                 {
-                    // 麦克风恢复后继续写入新片段。
-                    BeginSegment(_session);
+                    // 麦克风或磁盘恢复后继续写入新片段。
+                    if (BeginSegment(_session))
+                        SetState(RecorderState.Recording, $"正在录制（恢复）：{_session.SubjectName}");
                 }
             }
 
@@ -276,16 +281,24 @@ public class RecorderController : IDisposable
                 _microphone.IsCapturing)
             {
                 _microphone.SampleSink = null;
-                _microphone.StopCaptureWithoutWaiting();
+                releaseMicrophone = true;
                 Volatile.Write(ref _audioLevelPermille, 0);
                 SetState(RecorderState.Idle, "待机（麦克风已关闭）");
             }
         }
+
+        // 释放设备会同步等待 NAudio 的采集线程退出，放到锁外执行，避免阻塞其他线程。
+        if (releaseMicrophone)
+            _microphone.StopCaptureWithoutWaiting();
     }
 
     private void EnsureMicrophone(DateTime now, RecorderSettings settings, bool windowActive)
     {
         if (_microphone.IsCapturing)
+            return;
+
+        // 另一个线程正在打开麦克风，等它结束后再判断，避免误报打开失败。
+        if (_microphone.IsStarting)
             return;
 
         if (now.Ticks < Volatile.Read(ref _nextMicrophoneRetryTicks))
@@ -333,13 +346,23 @@ public class RecorderController : IDisposable
             return;
         }
 
-        string? error = null;
-        if (!_microphone.IsCapturing &&
-            _microphone.TryStartCapture(_settingsService.Settings.MicrophoneDeviceId, out error))
+        // 采集正在另一个线程上打开：等它结束后由调度器接管，不要再并发创建一套采集。
+        if (_microphone.IsStarting)
+            return;
+
+        if (_microphone.IsCapturing)
         {
+            // 空闲释放时清空过采样接收者，这里补回来，否则电平条会一直是 0。
+            _microphone.SampleSink ??= OnSamples;
+            return;
+        }
+
+        if (_microphone.TryStartCapture(_settingsService.Settings.MicrophoneDeviceId, out var error))
+        {
+            _microphone.SampleSink ??= OnSamples;
             SetState(RecorderState.Idle, "待机");
         }
-        else if (!_microphone.IsCapturing)
+        else
         {
             SetState(RecorderState.Unavailable, $"麦克风打开失败：{error}");
         }
@@ -393,6 +416,9 @@ public class RecorderController : IDisposable
         {
             _logger.LogError(ex, "创建录音文件失败：{Path}", outputPath);
             TryDelete(outputPath);
+            // 短时间内不再重试，避免每秒重复创建一个注定失败的文件（例如录音目录不可用）。
+            Volatile.Write(ref _segmentRetryAtTicks,
+                _timeService.GetCurrentLocalDateTime().AddSeconds(SegmentRetrySeconds).Ticks);
             SetState(RecorderState.Unavailable, "无法创建录音文件");
             return false;
         }
@@ -432,14 +458,22 @@ public class RecorderController : IDisposable
         {
             // 只在失败的第一帧记录一次，避免每个回调（约 20ms）都写一条日志。
             if (Interlocked.Exchange(ref _writeFaulted, 1) == 0)
-                _logger.LogError(ex, "写入录音数据失败，30 秒后重试。");
+                _logger.LogError(ex, "写入录音数据失败，{Seconds} 秒后重试。", SegmentRetrySeconds);
 
             lock (_gate)
             {
-                Volatile.Write(ref _segmentRetryAtTicks,
-                    _timeService.GetCurrentLocalDateTime().AddSeconds(30).Ticks);
-                SuspendCurrentSegment();
-                SetState(RecorderState.Unavailable, "写入录音文件失败，稍后重试…");
+                if (_session != null)
+                {
+                    Volatile.Write(ref _segmentRetryAtTicks,
+                        _timeService.GetCurrentLocalDateTime().AddSeconds(SegmentRetrySeconds).Ticks);
+                    SuspendCurrentSegment();
+                    SetState(RecorderState.Unavailable, "写入录音文件失败，稍后重试…");
+                }
+                else if (_testRecorder != null)
+                {
+                    // 试录没有恢复机制，直接收尾，由 FinishTestRecording 给出准确提示。
+                    FinishTestRecording();
+                }
             }
         }
     }
@@ -888,7 +922,8 @@ public class RecorderController : IDisposable
     }
 #endif
 
-    private void MaybePrompt(List<RecordingWindow> windows, DateTime now, RecorderSettings settings)    {
+    private void MaybePrompt(List<RecordingWindow> windows, DateTime now, RecorderSettings settings)
+    {
         if (!settings.PromptBeforeRecording)
             return;
 
