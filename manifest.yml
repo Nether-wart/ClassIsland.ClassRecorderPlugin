@@ -4,7 +4,7 @@ description: 在指定课程期间使用麦克风录制课堂音频，直接编�
 entranceAssembly: "ClassIsland.ClassRecorderPlugin.dll"
 url: https://github.com/Nether-wart/ClassIsland.ClassRecorderPlugin
 apiVersion: 2.0.0.0
-version: 1.0.0.0
+version: 1.1.0.0
 author: Nether-wart
 icon: icon.png
 readme: README.md
