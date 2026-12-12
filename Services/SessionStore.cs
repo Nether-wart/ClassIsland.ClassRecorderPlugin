@@ -104,8 +104,7 @@ public class SessionStore
     {
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
-            File.WriteAllText(_path, JsonSerializer.Serialize(_sessions, SerializerOptions));
+            AtomicFile.WriteAllText(_path, JsonSerializer.Serialize(_sessions, SerializerOptions));
         }
         catch (Exception ex)
         {

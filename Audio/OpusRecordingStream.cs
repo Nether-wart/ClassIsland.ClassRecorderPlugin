@@ -205,7 +205,18 @@ public sealed class OpusRecordingStream : IDisposable
 
     private static long ToBytes(double megabytes) => Math.Max(1, (long)Math.Round(megabytes * 1024 * 1024));
 
-    public void Dispose() => Finish();
+    /// <summary>释放资源。收尾失败时只记录日志，不向调用方抛出（Dispose 不应抛异常）。</summary>
+    public void Dispose()
+    {
+        try
+        {
+            Finish();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "释放录音流时收尾失败：{Path}", FilePath);
+        }
+    }
 
     /// <summary>
     /// 控制编码数据何时落盘的写入流。数据先进入内存，达到上限或显式 Flush 时写入底层文件。

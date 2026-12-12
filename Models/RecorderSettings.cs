@@ -120,6 +120,9 @@ public partial class RecorderSettings : ObservableObject
     /// </summary>
     public void Normalize()
     {
+        if (!Enum.IsDefined(Quality))
+            Quality = RecorderQuality.Medium;
+
         if (MaxTotalSizeMb < MinTotalSizeMb)
             MaxTotalSizeMb = MinTotalSizeMb;
 

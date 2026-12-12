@@ -51,6 +51,7 @@ public partial class ClassRecorderSettingsViewModel : ObservableObject, IDisposa
     private readonly IProfileService _profileService;
     private bool _suppressSync;
     private bool _disposed;
+    private int _storageUsageUpdating;
     private readonly DispatcherTimer _levelTimer;
 
     public ClassRecorderSettingsViewModel(RecorderSettingsService settingsService,
@@ -222,7 +223,7 @@ public partial class ClassRecorderSettingsViewModel : ObservableObject, IDisposa
 
     public QualityOption SelectedQuality
     {
-        get => QualityOptions.First(x => x.Quality == Settings.Quality);
+        get => QualityOptions.FirstOrDefault(x => x.Quality == Settings.Quality) ?? QualityOptions[1];
         set
         {
             if (value == null || Settings.Quality == value.Quality)
@@ -433,6 +434,10 @@ public partial class ClassRecorderSettingsViewModel : ObservableObject, IDisposa
     /// </summary>
     private void UpdateStorageUsage()
     {
+        // 状态变化可能连续触发，统计进行中时跳过，避免重复遍历整个录音目录。
+        if (Interlocked.Exchange(ref _storageUsageUpdating, 1) == 1)
+            return;
+
         _ = Task.Run(() =>
         {
             try
@@ -454,6 +459,10 @@ public partial class ClassRecorderSettingsViewModel : ObservableObject, IDisposa
             catch
             {
                 // 统计失败不影响其他功能。
+            }
+            finally
+            {
+                Volatile.Write(ref _storageUsageUpdating, 0);
             }
         });
     }

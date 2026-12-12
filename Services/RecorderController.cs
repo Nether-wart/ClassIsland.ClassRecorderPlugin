@@ -43,9 +43,12 @@ public class RecorderController : IDisposable
     private Timer? _timer;
     private RecordingSession? _session;
     private OpusRecordingStream? _liveRecorder;
-    private DateTime _nextMicrophoneRetry = DateTime.MinValue;
+    private long _nextMicrophoneRetryTicks;
     private string? _lastPromptKey;
-    private RecordingSession? _pendingResume;
+    private readonly List<RecordingSession> _pendingResumes = [];
+    private int _pendingResumeCount;
+    private int _writeFaulted;
+    private long _segmentRetryAtTicks;
     private bool _initialized;
     private bool _disposed;
     private RecorderState _state = RecorderState.Idle;
@@ -182,8 +185,6 @@ public class RecorderController : IDisposable
         var now = _timeService.GetCurrentLocalDateTime();
         var settings = _settingsService.Settings;
 
-        EnsureMicrophone(now, settings);
-
         List<RecordingWindow> windows;
         try
         {
@@ -194,6 +195,13 @@ public class RecorderController : IDisposable
             _logger.LogError(ex, "计算录音时间窗口失败。");
             windows = [];
         }
+
+        var current = windows
+            .Where(w => now >= w.Start && now < w.Stop)
+            .OrderByDescending(w => w.Start)
+            .FirstOrDefault();
+
+        EnsureMicrophone(now, settings, current != null);
 
         lock (_gate)
         {
@@ -212,33 +220,14 @@ public class RecorderController : IDisposable
                 Volatile.Write(ref _audioLevelPermille, level * 6 / 10);
             }
 
-            // 意外恢复：重启后若未到结束时间，继续录制。
-            if (_session == null && _pendingResume != null)
-            {
-                if (now >= _pendingResume.PlannedStop)
-                {
-                    _pendingResume = null;
-                }
-                else if (_microphone.IsCapturing)
-                {
-                    var resume = _pendingResume;
-                    _pendingResume = null;
-                    _session = resume;
-                    if (BeginSegment(resume))
-                    {
-                        SetState(RecorderState.Recording, $"正在录制（恢复）：{resume.SubjectName}");
-                    }
-                    else
-                    {
-                        _session = null;
-                    }
-                }
-            }
+            // 写入失败后短暂退避，避免每秒重建一个注定失败的文件。
+            var canStartSegment = now.Ticks >= Volatile.Read(ref _segmentRetryAtTicks);
 
-            var current = windows
-                .Where(w => now >= w.Start && now < w.Stop)
-                .OrderByDescending(w => w.Start)
-                .FirstOrDefault();
+            // 意外恢复：重启后若未到结束时间，继续录制。
+            if (_session == null && _testRecorder == null && canStartSegment)
+            {
+                ResumePendingSessions(now);
+            }
 
             if (_session != null)
             {
@@ -249,14 +238,15 @@ public class RecorderController : IDisposable
                 {
                     FinishSession();
                 }
-                else if (_liveRecorder == null && _microphone.IsCapturing)
+                else if (_liveRecorder == null && _microphone.IsCapturing && canStartSegment)
                 {
                     // 麦克风恢复后继续写入新片段。
                     BeginSegment(_session);
                 }
             }
 
-            if (_session == null && current != null && _pendingResume == null && _testRecorder == null)
+            if (_session == null && current != null && Volatile.Read(ref _pendingResumeCount) == 0 &&
+                _testRecorder == null && canStartSegment)
             {
                 var session = CreateSession(current, settings);
                 _session = session;
@@ -276,15 +266,29 @@ public class RecorderController : IDisposable
             _liveRecorder?.FlushIfNeeded();
             _testRecorder?.UpdateLimits(settings.MaxBufferSizeMb, settings.MaxBufferDurationSeconds);
             _testRecorder?.FlushIfNeeded();
+
+            // 不保持常开时，空闲（无课程、无试录、无待恢复片段）就释放麦克风。
+            if (!settings.KeepMicrophoneOpen &&
+                _session == null &&
+                _testRecorder == null &&
+                _liveRecorder == null &&
+                Volatile.Read(ref _pendingResumeCount) == 0 &&
+                _microphone.IsCapturing)
+            {
+                _microphone.SampleSink = null;
+                _microphone.StopCaptureWithoutWaiting();
+                Volatile.Write(ref _audioLevelPermille, 0);
+                SetState(RecorderState.Idle, "待机（麦克风已关闭）");
+            }
         }
     }
 
-    private void EnsureMicrophone(DateTime now, RecorderSettings settings)
+    private void EnsureMicrophone(DateTime now, RecorderSettings settings, bool windowActive)
     {
         if (_microphone.IsCapturing)
             return;
 
-        if (now < _nextMicrophoneRetry)
+        if (now.Ticks < Volatile.Read(ref _nextMicrophoneRetryTicks))
             return;
 
         // 未找到任何麦克风时不做自动探测，等待用户点击重试。
@@ -294,21 +298,23 @@ public class RecorderController : IDisposable
             return;
         }
 
-        var needed = settings.KeepMicrophoneOpen || _session != null || _pendingResume != null;
+        // 进入录音窗口时就必须打开麦克风：会话要等采集开始后才能创建。
+        var needed = settings.KeepMicrophoneOpen || windowActive || _session != null ||
+                     Volatile.Read(ref _pendingResumeCount) > 0;
         if (!needed)
             return;
 
         if (_microphone.TryStartCapture(settings.MicrophoneDeviceId, out var error))
         {
             _microphone.SampleSink ??= OnSamples;
-            if (_session == null && _pendingResume == null)
+            if (_session == null && Volatile.Read(ref _pendingResumeCount) == 0)
             {
                 SetState(RecorderState.Idle, "待机");
             }
         }
         else
         {
-            _nextMicrophoneRetry = now.AddSeconds(15);
+            Volatile.Write(ref _nextMicrophoneRetryTicks, now.AddSeconds(15).Ticks);
             SetState(RecorderState.Unavailable, $"麦克风打开失败，稍后重试：{error}");
             _logger.LogWarning("麦克风打开失败，15 秒后重试：{Error}", error);
         }
@@ -319,7 +325,7 @@ public class RecorderController : IDisposable
     /// </summary>
     public void RetryMicrophone()
     {
-        _nextMicrophoneRetry = DateTime.MinValue;
+        Volatile.Write(ref _nextMicrophoneRetryTicks, 0);
         _microphone.RefreshDevices();
         if (!_microphone.IsAvailable)
         {
@@ -347,7 +353,7 @@ public class RecorderController : IDisposable
         _microphone.CaptureFailed -= OnCaptureFailed;
         _microphone.StopCapture();
         _microphone.CaptureFailed += OnCaptureFailed;
-        _nextMicrophoneRetry = DateTime.MinValue;
+        Volatile.Write(ref _nextMicrophoneRetryTicks, 0);
         RetryMicrophone();
     }
 
@@ -393,6 +399,7 @@ public class RecorderController : IDisposable
 
         session.OutputFilePath = outputPath;
         _microphone.SampleSink = OnSamples;
+        Volatile.Write(ref _writeFaulted, 0);
         _store.Update(session);
 
         _logger.LogInformation("开始写入录音片段 #{Segment}：{Path}", session.SegmentIndex, outputPath);
@@ -412,6 +419,10 @@ public class RecorderController : IDisposable
 
         Volatile.Write(ref _audioLevelPermille, peak * 1000 / 32768);
 
+        // 上一次写入已失败：丢弃采样，等待调度器在退避时间后重开片段。
+        if (Volatile.Read(ref _writeFaulted) != 0)
+            return;
+
         try
         {
             _liveRecorder?.Write(samples, count);
@@ -419,8 +430,52 @@ public class RecorderController : IDisposable
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "写入录音数据失败。");
+            // 只在失败的第一帧记录一次，避免每个回调（约 20ms）都写一条日志。
+            if (Interlocked.Exchange(ref _writeFaulted, 1) == 0)
+                _logger.LogError(ex, "写入录音数据失败，30 秒后重试。");
+
+            lock (_gate)
+            {
+                Volatile.Write(ref _segmentRetryAtTicks,
+                    _timeService.GetCurrentLocalDateTime().AddSeconds(30).Ticks);
+                SuspendCurrentSegment();
+                SetState(RecorderState.Unavailable, "写入录音文件失败，稍后重试…");
+            }
         }
+    }
+
+    /// <summary>
+    /// 结束当前片段并按意外恢复规则转入 recovery 目录；会话保留，麦克风恢复后继续录制。
+    /// </summary>
+    private void SuspendCurrentSegment()
+    {
+        var recorder = _liveRecorder;
+        _liveRecorder = null;
+        var path = _session?.OutputFilePath ?? "";
+
+        // 已经收尾过（例如写入失败与采集中断同时发生），避免重复递增片段编号。
+        if (recorder == null && path.Length == 0)
+            return;
+
+        try
+        {
+            recorder?.Finish();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "结束中断的录音片段失败：{Path}", path);
+        }
+
+        if (_session == null)
+            return;
+
+        if (path.Length > 0 && !IsInRecoveryFolder(path))
+            MoveSegmentToRecovery(_session, path);
+
+        _session.RecoveryMode = true;
+        _session.SegmentIndex = Math.Max(1, _session.SegmentIndex) + 1;
+        _session.OutputFilePath = "";
+        _store.Update(_session);
     }
 
     private void FinishSession()
@@ -462,6 +517,11 @@ public class RecorderController : IDisposable
             SetState(RecorderState.Idle, $"已保存：{Path.GetFileName(session.OutputFilePath)}");
             _logger.LogInformation("录音已保存：{Path}", session.OutputFilePath);
         }
+        else if (session.RecoveryMode && session.SegmentIndex > 1)
+        {
+            // 片段在麦克风/磁盘中断时已经收尾并转入 recovery 目录，数据没有丢。
+            SetState(RecorderState.Idle, "录音中断，片段已保存到 recovery 目录");
+        }
         else
         {
             SetState(RecorderState.Idle, "录音结束，但收尾写入失败");
@@ -490,6 +550,12 @@ public class RecorderController : IDisposable
             if (_testRecorder != null)
             {
                 error = "试录正在进行中。";
+                return false;
+            }
+
+            if (Volatile.Read(ref _pendingResumeCount) > 0)
+            {
+                error = "有未完成的录音正在恢复，暂时无法试录。";
                 return false;
             }
 
@@ -532,6 +598,7 @@ public class RecorderController : IDisposable
             _testOutputPath = outputPath;
             _testStopAt = now.Add(duration);
             _microphone.SampleSink = OnSamples;
+            Volatile.Write(ref _writeFaulted, 0);
             SetState(RecorderState.Recording, "正在试录…");
             _logger.LogInformation("开始试录 {Duration}。", duration);
             return true;
@@ -576,8 +643,7 @@ public class RecorderController : IDisposable
     /// </summary>
     public (long TotalBytes, int FileCount) GetStorageUsage()
     {
-        var root = GetAudioRoot();
-        return (_storage.GetTotalSize(root), _storage.GetRecordingFileCount(root));
+        return _storage.GetUsage(GetAudioRoot());
     }
 
     #endregion
@@ -629,7 +695,8 @@ public class RecorderController : IDisposable
     private void OnCaptureFailed(object? sender, Exception exception)
     {
         _logger.LogError(exception, "麦克风采集中断，稍后重试。");
-        _nextMicrophoneRetry = _timeService.GetCurrentLocalDateTime().AddSeconds(15);
+        Volatile.Write(ref _nextMicrophoneRetryTicks,
+            _timeService.GetCurrentLocalDateTime().AddSeconds(15).Ticks);
 
         lock (_gate)
         {
@@ -641,26 +708,7 @@ public class RecorderController : IDisposable
 
             // 当前片段按意外恢复规则保存到 recovery 目录，麦克风恢复后继续录制。
             _microphone.SampleSink = null;
-            var recorder = _liveRecorder;
-            _liveRecorder = null;
-            var path = _session.OutputFilePath;
-
-            try
-            {
-                recorder?.Finish();
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "结束中断的录音片段失败：{Path}", path);
-            }
-
-            if (!string.IsNullOrEmpty(path) && !IsInRecoveryFolder(path))
-                MoveSegmentToRecovery(_session, path);
-
-            _session.RecoveryMode = true;
-            _session.SegmentIndex = Math.Max(1, _session.SegmentIndex) + 1;
-            _session.OutputFilePath = "";
-            _store.Update(_session);
+            SuspendCurrentSegment();
 
             SetState(RecorderState.Unavailable, "麦克风已断开，稍后重试…");
         }
@@ -691,7 +739,7 @@ public class RecorderController : IDisposable
                 session.SegmentIndex = Math.Max(1, session.SegmentIndex) + 1;
                 session.OutputFilePath = "";
                 _store.Update(session);
-                _pendingResume = session;
+                _pendingResumes.Add(session);
                 _logger.LogWarning("「{Subject}」的录音尚未到结束时间，将在启动后继续录制。", session.SubjectName);
             }
             else
@@ -699,7 +747,48 @@ public class RecorderController : IDisposable
                 _store.Remove(session);
             }
         }
+
+        UpdatePendingResumeCount();
     }
+
+    /// <summary>
+    /// 清理已过期、或启动第一条待恢复会话。调用方必须持有 <see cref="_gate"/>。
+    /// </summary>
+    private void ResumePendingSessions(DateTime now)
+    {
+        for (var i = _pendingResumes.Count - 1; i >= 0; i--)
+        {
+            var expired = _pendingResumes[i];
+            if (now < expired.PlannedStop)
+                continue;
+
+            _pendingResumes.RemoveAt(i);
+            _store.Remove(expired);
+        }
+
+        UpdatePendingResumeCount();
+
+        if (_pendingResumes.Count == 0 || !_microphone.IsCapturing)
+            return;
+
+        var resume = _pendingResumes[0];
+        _pendingResumes.RemoveAt(0);
+        UpdatePendingResumeCount();
+
+        _session = resume;
+        if (BeginSegment(resume))
+        {
+            SetState(RecorderState.Recording, $"正在录制（恢复）：{resume.SubjectName}");
+        }
+        else
+        {
+            _session = null;
+            _pendingResumes.Insert(0, resume);
+            UpdatePendingResumeCount();
+        }
+    }
+
+    private void UpdatePendingResumeCount() => Volatile.Write(ref _pendingResumeCount, _pendingResumes.Count);
 
     #endregion
 
@@ -891,7 +980,8 @@ public class RecorderController : IDisposable
         try
         {
             var settings = _settingsService.Settings;
-            _storage.Purge(GetAudioRoot(), (long)settings.MaxTotalSizeMb * 1024 * 1024, _logger);
+            _storage.Purge(GetAudioRoot(), (long)settings.MaxTotalSizeMb * 1024 * 1024, _logger,
+                _liveRecorder?.FilePath);
         }
         catch (Exception ex)
         {

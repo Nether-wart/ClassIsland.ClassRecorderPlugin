@@ -28,6 +28,8 @@ public sealed class MicrophoneManager : IDisposable
     private CancellationTokenSource? _pumpCancellation;
     private Task? _pumpTask;
     private bool _isStopping;
+    private bool _starting;
+    private int _captureGeneration;
     private bool _disposed;
     private bool _syntheticRunning;
 
@@ -136,6 +138,7 @@ public sealed class MicrophoneManager : IDisposable
     {
         error = null;
 
+        int generation;
         lock (_gate)
         {
             if (_disposed)
@@ -146,6 +149,13 @@ public sealed class MicrophoneManager : IDisposable
 
             if (_capture != null || _syntheticRunning)
                 return true;
+
+            // 另一个线程正在打开设备：避免并发创建两套采集，否则会泄漏一套并重复写入采样。
+            if (_starting)
+                return true;
+
+            _starting = true;
+            generation = _captureGeneration;
         }
 
 #if DEBUG
@@ -159,10 +169,10 @@ public sealed class MicrophoneManager : IDisposable
         WasapiCapture? capture = null;
         BufferedWaveProvider? buffer = null;
         CancellationTokenSource? cancellation = null;
+        MMDevice? device = null;
 
         try
         {
-            MMDevice? device = null;
             if (!string.IsNullOrWhiteSpace(deviceId))
             {
                 try
@@ -172,6 +182,10 @@ public sealed class MicrophoneManager : IDisposable
                     if (candidate != null && candidate.State == DeviceState.Active)
                     {
                         device = candidate;
+                    }
+                    else
+                    {
+                        candidate?.Dispose();
                     }
                 }
                 catch (Exception ex)
@@ -223,13 +237,26 @@ public sealed class MicrophoneManager : IDisposable
 
             CaptureSampleRate = samples.WaveFormat.SampleRate;
 
-            _isStopping = false;
             capture.DataAvailable += OnDataAvailable;
             capture.RecordingStopped += OnRecordingStopped;
 
             cancellation = new CancellationTokenSource();
             lock (_gate)
             {
+                _starting = false;
+
+                // 打开过程中被 StopCapture/Dispose 打断：放弃本次启动，避免留下无人管理的采集。
+                if (_disposed || generation != _captureGeneration)
+                {
+                    capture.DataAvailable -= OnDataAvailable;
+                    capture.RecordingStopped -= OnRecordingStopped;
+                    capture.Dispose();
+                    cancellation.Dispose();
+                    error = "麦克风采集已取消。";
+                    return false;
+                }
+
+                _isStopping = false;
                 _capture = capture;
                 _buffer = buffer;
                 _pumpCancellation = cancellation;
@@ -245,6 +272,11 @@ public sealed class MicrophoneManager : IDisposable
             error = ex.Message;
             LastError = ex.Message;
             _logger.LogError(ex, "打开麦克风失败。");
+
+            lock (_gate)
+            {
+                _starting = false;
+            }
 
             try
             {
@@ -263,12 +295,24 @@ public sealed class MicrophoneManager : IDisposable
 
             return false;
         }
+        finally
+        {
+            // WasapiCapture 只持有 AudioClient 的引用，构造完成后即可释放设备对象，避免 COM 引用泄漏。
+            device?.Dispose();
+        }
     }
 
     /// <summary>
     /// 关闭麦克风。
     /// </summary>
-    public void StopCapture()
+    public void StopCapture() => StopCaptureCore(waitForPump: true);
+
+    /// <summary>
+    /// 关闭麦克风但不等待采集线程退出。用于在持有调度锁时释放空闲麦克风，避免与采集线程互相等待。
+    /// </summary>
+    public void StopCaptureWithoutWaiting() => StopCaptureCore(waitForPump: false);
+
+    private void StopCaptureCore(bool waitForPump)
     {
         WasapiCapture? capture;
         CancellationTokenSource? cancellation;
@@ -285,6 +329,8 @@ public sealed class MicrophoneManager : IDisposable
             _pumpTask = null;
             _syntheticRunning = false;
             _isStopping = true;
+            // 让正在进行的启动流程放弃创建采集。
+            _captureGeneration++;
         }
 
         try
@@ -311,13 +357,16 @@ public sealed class MicrophoneManager : IDisposable
             }
         }
 
-        try
+        if (waitForPump)
         {
-            pump?.Wait(TimeSpan.FromSeconds(2));
-        }
-        catch
-        {
-            // 忽略。
+            try
+            {
+                pump?.Wait(TimeSpan.FromSeconds(2));
+            }
+            catch
+            {
+                // 忽略。
+            }
         }
 
         cancellation?.Dispose();
@@ -328,6 +377,8 @@ public sealed class MicrophoneManager : IDisposable
     {
         lock (_gate)
         {
+            _starting = false;
+            _isStopping = false;
             _pumpCancellation = new CancellationTokenSource();
             _syntheticRunning = true;
             _pumpTask = Task.Run(() => SyntheticPumpAsync(_pumpCancellation.Token));
@@ -396,20 +447,28 @@ public sealed class MicrophoneManager : IDisposable
         if (e.Exception == null || _isStopping)
             return;
 
+        // 事件可能被 Post 到 UI 线程后延迟执行；若期间已经换了新的采集，忽略这条过期事件。
+        if (!ReferenceEquals(sender, _capture))
+            return;
+
         LastError = e.Exception.Message;
         _logger.LogError(e.Exception, "麦克风采集中断。");
 
-        // 清理当前采集，使后续重试可以重新打开设备。
-        try
+        // 清理和通知都放到后台线程：RecordingStopped 会被 Post 到创建采集的线程（通常是 UI 线程），
+        // 而 StopCapture 需要等待采集线程退出，不能阻塞 UI。
+        _ = Task.Run(() =>
         {
-            StopCapture();
-        }
-        catch
-        {
-            // 忽略。
-        }
+            try
+            {
+                StopCapture();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "停止中断的麦克风采集时发生异常。");
+            }
 
-        CaptureFailed?.Invoke(this, e.Exception);
+            CaptureFailed?.Invoke(this, e.Exception);
+        });
     }
 
     private async Task PumpAsync(ISampleProvider samples, CancellationToken cancellationToken)
@@ -429,6 +488,8 @@ public sealed class MicrophoneManager : IDisposable
                 catch (Exception ex)
                 {
                     _logger.LogError(ex, "读取麦克风采样失败。");
+                    // 必须关闭采集，否则 IsCapturing 会一直为 true，重试逻辑永远不会触发。
+                    StopCaptureCore(waitForPump: false);
                     CaptureFailed?.Invoke(this, ex);
                     return;
                 }
@@ -456,6 +517,7 @@ public sealed class MicrophoneManager : IDisposable
                 catch (Exception ex)
                 {
                     _logger.LogError(ex, "写入录音数据失败。");
+                    StopCaptureCore(waitForPump: false);
                     CaptureFailed?.Invoke(this, ex);
                     return;
                 }

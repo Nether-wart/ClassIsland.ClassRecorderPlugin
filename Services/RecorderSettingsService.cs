@@ -73,9 +73,13 @@ public class RecorderSettingsService
 
         lock (_saveGate)
         {
-            _pendingSave?.Cancel();
-            _pendingSave = new CancellationTokenSource();
-            var token = _pendingSave.Token;
+            var previous = _pendingSave;
+            var next = new CancellationTokenSource();
+            _pendingSave = next;
+            previous?.Cancel();
+            previous?.Dispose();
+
+            var token = next.Token;
             _ = Task.Run(async () =>
             {
                 try
@@ -96,15 +100,18 @@ public class RecorderSettingsService
     /// </summary>
     public void Save()
     {
-        try
+        // 防抖保存与退出时的保存可能并发，串行化以免同时写同一个文件。
+        lock (_saveGate)
         {
-            Directory.CreateDirectory(ConfigFolder);
-            var json = JsonSerializer.Serialize(Settings, SerializerOptions);
-            File.WriteAllText(_settingsPath, json);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "保存上课录制插件设置失败。");
+            try
+            {
+                var json = JsonSerializer.Serialize(Settings, SerializerOptions);
+                AtomicFile.WriteAllText(_settingsPath, json);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "保存上课录制插件设置失败。");
+            }
         }
     }
 }
